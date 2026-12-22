@@ -30,6 +30,7 @@ public class MainHook extends XposedModule {
     private volatile boolean enforcing;
     private final WeakHashMap<View, Saved> saved = new WeakHashMap<View, Saved>();
     private final WeakHashMap<TextView, List<View>> collapsedByText = new WeakHashMap<TextView, List<View>>();
+    private final ThreadLocal<Boolean> applying = new ThreadLocal<Boolean>();
 
     private boolean match(Object o) {
         if (o == null) return false;
@@ -40,6 +41,8 @@ public class MainHook extends XposedModule {
     }
 
     private void collapseView(View v) {
+        if (Boolean.TRUE.equals(applying.get())) return;
+        applying.set(Boolean.TRUE);
         try {
             if (!saved.containsKey(v)) {
                 Saved s = new Saved();
@@ -72,7 +75,17 @@ public class MainHook extends XposedModule {
             }
             Object p = v.getParent();
             if (p instanceof ViewGroup) ((ViewGroup) p).requestLayout();
-        } catch (Throwable ignored) {}
+        } catch (Throwable ignored) {} finally { applying.set(Boolean.FALSE); }
+    }
+
+    private boolean isIndicator(View v) {
+        try { return v.getId() != View.NO_ID && "limited_experience_indicator_container".equals(v.getResources().getResourceEntryName(v.getId())); } catch (Throwable t) { return false; }
+    }
+    private void syncCollapse(View v, String where) {
+        long t0 = System.nanoTime();
+        collapseView(v);
+        long dtUs = (System.nanoTime() - t0) / 1000;
+        try { log(4, "SpFix", "sync collapse via " + where + " at=" + System.currentTimeMillis() + " dtUs=" + dtUs + " vis=" + v.getVisibility() + " h=" + v.getHeight()); } catch (Throwable ignored) {}
     }
 
     private void restoreView(View v) {
@@ -202,6 +215,16 @@ public class MainHook extends XposedModule {
             if (d == null) return;
             View nav = findByIdName(d, "navigation_bar");
             if (nav == null) return;
+            // limited_experience_indicator_container is the slow-connection
+            // banner layer below navigation_bar (measured h=82 at
+            // [0,2318][1080,2400]). Collapse it whenever present; do not
+            // depend on Resources timing, text may be cached empty.
+            View indicator = findByIdName(d, "limited_experience_indicator_container");
+            if (indicator != null && indicator.getHeight() > 0) {
+                int[] iloc = new int[2]; indicator.getLocationOnScreen(iloc);
+                log(4, "SpFix", "collapsing limited_experience_indicator_container bounds=[" + iloc[0] + "," + iloc[1] + "][" + (iloc[0]+indicator.getWidth()) + "," + (iloc[1]+indicator.getHeight()) + "] h=" + indicator.getHeight());
+                collapseView(indicator);
+            }
             int h = nav.getHeight();
             boolean bannerActive = System.currentTimeMillis() - lastBlockedAt < 15000;
             if (h > 80 && h < 220 && !bannerActive && h != navBaselineHeight) {
@@ -259,7 +282,7 @@ public class MainHook extends XposedModule {
                 int n = 0;
                 @Override public void run() {
                     enforceNavHeight();
-                    if (++n < 40) h.postDelayed(this, 500);
+                    if (++n < 240) h.postDelayed(this, 500);
                     else enforcing = false;
                 }
             });
@@ -423,7 +446,63 @@ public class MainHook extends XposedModule {
                     } catch (Throwable t) { try { log(4, "SpFix", "no Compose class " + cn); } catch (Throwable ignored) {} }
                 }
             } catch (Throwable t) { try { log(6, "SpFix", "compose hook failed", t); } catch (Throwable ignored) {} }
-            log(4, "SpFix", "ready v1.5 nav-collapse");
+
+            // Synchronous collapse: indicator must never draw a padded frame.
+            try {
+                Method m = View.class.getDeclaredMethod("onAttachedToWindow");
+                hook(m).intercept(new XposedInterface.Hooker() {
+                    @Override public Object intercept(XposedInterface.Chain chain) throws Throwable {
+                        View v = (View) chain.getThisObject();
+                        if (isIndicator(v)) syncCollapse(v, "onAttachedToWindow-pre");
+                        Object r = chain.proceed();
+                        if (isIndicator(v)) syncCollapse(v, "onAttachedToWindow-post");
+                        return r;
+                    }
+                });
+                log(4, "SpFix", "hooked View.onAttachedToWindow");
+            } catch (Throwable t) { try { log(6, "SpFix", "attach hook failed", t); } catch (Throwable ignored) {} }
+            try {
+                Method m = View.class.getDeclaredMethod("setVisibility", int.class);
+                hook(m).intercept(new XposedInterface.Hooker() {
+                    @Override public Object intercept(XposedInterface.Chain chain) throws Throwable {
+                        View v = (View) chain.getThisObject();
+                        if (!Boolean.TRUE.equals(applying.get()) && isIndicator(v)) {
+                            long t0 = System.nanoTime();
+                            Object r = chain.proceed(new Object[]{View.GONE});
+                            syncCollapse(v, "setVisibility");
+                            try { log(4, "SpFix", "sync setVisibility intercepted dtUs=" + ((System.nanoTime()-t0)/1000)); } catch (Throwable ignored) {}
+                            return r;
+                        }
+                        return chain.proceed();
+                    }
+                });
+                log(4, "SpFix", "hooked View.setVisibility");
+            } catch (Throwable t) { try { log(6, "SpFix", "visibility hook failed", t); } catch (Throwable ignored) {} }
+            try {
+                Method m = View.class.getDeclaredMethod("setLayoutParams", ViewGroup.LayoutParams.class);
+                hook(m).intercept(new XposedInterface.Hooker() {
+                    @Override public Object intercept(XposedInterface.Chain chain) throws Throwable {
+                        View v = (View) chain.getThisObject();
+                        if (!Boolean.TRUE.equals(applying.get()) && isIndicator(v)) {
+                            List<Object> args = chain.getArgs();
+                            if (!args.isEmpty() && args.get(0) instanceof ViewGroup.LayoutParams) {
+                                ViewGroup.LayoutParams lp = (ViewGroup.LayoutParams) args.get(0);
+                                lp.height = 0;
+                                if (lp instanceof ViewGroup.MarginLayoutParams) {
+                                    ((ViewGroup.MarginLayoutParams) lp).topMargin = 0;
+                                    ((ViewGroup.MarginLayoutParams) lp).bottomMargin = 0;
+                                }
+                            }
+                            Object r = chain.proceed(args.toArray());
+                            syncCollapse(v, "setLayoutParams");
+                            return r;
+                        }
+                        return chain.proceed();
+                    }
+                });
+                log(4, "SpFix", "hooked View.setLayoutParams");
+            } catch (Throwable t) { try { log(6, "SpFix", "layoutparams hook failed", t); } catch (Throwable ignored) {} }
+            log(4, "SpFix", "ready v1.10 sync-collapse");
 
         } catch (Throwable t) {
             try { log(6, "SpFix", "onPackageReady failed", t); } catch (Throwable ignored) {}
