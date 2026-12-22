@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="io.github.gloriagem91081.spotifybannerhide" android:versionCode="9" android:versionName="1.8">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="io.github.gloriagem91081.spotifybannerhide" android:versionCode="11" android:versionName="1.10">
     <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="31"/>
     <application android:label="Spotify 連接提示隱藏" android:hasCode="true"/>
 </manifest>
